@@ -6,7 +6,8 @@
 # Installs:
 #   ~/.local/share/agent-bridge/bridge.py
 #   ~/.config/agent-bridge/token            (chmod 600, preserved on re-install)
-#   ~/.local/bin/agent-bridge               (CLI: start/stop/restart/status/logs/token/url/uninstall)
+#   ~/.local/bin/agent-bridge               (CLI: start/stop/restart/status/logs/token/url/events/hook/uninstall)
+#   events store (created on first event): ~/.local/share/agent-bridge/events.jsonl (last 200)
 #   macOS : ~/Library/LaunchAgents/io.agentbridge.daemon.plist (RunAtLoad + KeepAlive)
 #           logs -> ~/Library/Logs/agent-bridge.log
 #   Linux : ~/.config/systemd/user/agent-bridge.service (if systemd --user is available)
@@ -133,8 +134,10 @@ Usage: agent-bridge <command>
   logs [-f]   Show the last 100 log lines (-f to follow)
   token       Print the Bearer token
   url         Print the local URL (and Tailscale Funnel URL if available)
+  events      Show recent agent events (GET /events; --since N --limit N --json)
+  hook ...    Claude Code Stop/Notification hook: install | uninstall
   version     Print the version
-  uninstall   Stop the daemon and remove installed files and token
+  uninstall   Stop the daemon and remove installed files, token and Claude hook
 USAGE
 }
 
@@ -304,7 +307,132 @@ cmd_url() {
   fi
 }
 
+cmd_events() {
+  [ -s "$TOKEN_FILE" ] || die "토큰 파일이 없습니다: $TOKEN_FILE (install.sh 를 다시 실행하세요)"
+  python3 - "$HOST" "$PORT" "$TOKEN_FILE" "$@" <<'PY'
+import json, sys, urllib.parse, urllib.request
+
+host, port, token_file = sys.argv[1], sys.argv[2], sys.argv[3]
+args = sys.argv[4:]
+limit, since, as_json = "20", "0", False
+since_explicit = False
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--limit", "-n") and i + 1 < len(args):
+        limit = args[i + 1]
+        i += 2
+        continue
+    if a == "--since" and i + 1 < len(args):
+        since = args[i + 1]
+        since_explicit = True
+        i += 2
+        continue
+    if a.startswith("--limit=") or a.startswith("-n="):
+        limit = a.split("=", 1)[1]
+    elif a.startswith("--since="):
+        since = a.split("=", 1)[1]
+        since_explicit = True
+    elif a == "--json":
+        as_json = True
+    elif a in ("-h", "--help"):
+        print("Usage: agent-bridge events [--since N] [--limit N|-n N] [--json]")
+        sys.exit(0)
+    else:
+        print(f"agent-bridge events: unknown argument: {a}", file=sys.stderr)
+        sys.exit(2)
+    i += 1
+
+try:
+    with open(token_file, "r", encoding="utf-8") as fh:
+        token = fh.read().strip()
+except OSError:
+    print(f"agent-bridge: token file not found: {token_file}", file=sys.stderr)
+    sys.exit(1)
+if not token:
+    print("agent-bridge: token file is empty", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    n = max(1, min(100, int(limit)))
+except ValueError:
+    print(f"agent-bridge events: invalid --limit: {limit}", file=sys.stderr)
+    sys.exit(2)
+base = f"http://{host}:{port}/events"
+headers = {"Authorization": f"Bearer {token}"}
+
+def fetch(since_arg, limit_arg):
+    query = urllib.parse.urlencode({"since": since_arg, "limit": limit_arg})
+    req = urllib.request.Request(f"{base}?{query}", headers=headers)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+try:
+    if since_explicit:
+        data = fetch(since, n)
+        effective_since = since
+    else:
+        # Default view: show the newest N events (tail), not the oldest.
+        meta = fetch(2147483647, 1)
+        latest = int(meta.get("latest_seq") or 0)
+        effective_since = max(0, latest - n)
+        data = fetch(effective_since, n)
+        if not data.get("events") and latest > 0:
+            # Sequence gaps: fall back to the server's full window with a wider span.
+            effective_since = max(0, latest - max(n * 2, 100))
+            data = fetch(effective_since, n)
+            data["events"] = data.get("events", [])[-n:]
+except Exception as exc:
+    print(f"agent-bridge: cannot reach {base} ({exc})", file=sys.stderr)
+    sys.exit(1)
+
+if as_json:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    sys.exit(0)
+
+events = data.get("events", [])
+latest = data.get("latest_seq", 0)
+print(f"latest_seq={latest}  events={len(events)}  (since={effective_since}, limit={n})")
+for ev in events:
+    parts = [
+        f"#{ev.get('seq', '?')}",
+        str(ev.get("ts", "")),
+        str(ev.get("event", "")),
+        str(ev.get("agent", "")),
+    ]
+    if ev.get("session_id"):
+        parts.append(f"session={ev['session_id']}")
+    if ev.get("cwd"):
+        parts.append(f"cwd={ev['cwd']}")
+    if "stop_hook_active" in ev:
+        parts.append(f"stop_hook_active={str(ev['stop_hook_active']).lower()}")
+    print("  ".join(parts))
+    summary = ev.get("summary") or ""
+    if summary:
+        print(f"    {summary}")
+if not events:
+    print("(no new events)")
+PY
+}
+
+cmd_hook() {
+  case "${1:-}" in
+    install)   exec "$BRIDGE_PY" --install-claude-hook ;;
+    uninstall) exec "$BRIDGE_PY" --uninstall-claude-hook ;;
+    help|-h|--help|"")
+      printf 'Usage: agent-bridge hook <install|uninstall>\n'
+      ;;
+    *)
+      printf 'Usage: agent-bridge hook <install|uninstall>\n' >&2
+      exit 2
+      ;;
+  esac
+}
+
 cmd_uninstall() {
+  if [ -f "$BRIDGE_PY" ]; then
+    "$BRIDGE_PY" --uninstall-claude-hook >/dev/null 2>&1 || true
+  fi
   cmd_stop || true
   if is_macos; then
     rm -f "$PLIST"
@@ -318,7 +446,7 @@ cmd_uninstall() {
   rm -f "$PID_FILE"
   rm -rf "$APP_DIR" "$CONF_DIR" "$STATE_DIR"
   rm -f "$HOME/.local/bin/agent-bridge"
-  printf 'uninstalled agent-bridge (설치 파일·토큰·로그 삭제 완료)\n'
+  printf 'uninstalled agent-bridge (설치 파일·토큰·로그·Claude Code 훅 삭제 완료)\n'
 }
 
 cmd="${1:-status}"
@@ -331,6 +459,8 @@ case "$cmd" in
   logs) cmd_logs "$@" ;;
   token) cmd_token ;;
   url) cmd_url ;;
+  events) cmd_events "$@" ;;
+  hook) cmd_hook "$@" ;;
   version|--version|-V) exec "$BRIDGE_PY" --version ;;
   uninstall) cmd_uninstall ;;
   help|-h|--help) usage ;;
@@ -463,7 +593,10 @@ info "  토큰 파일   $TOKEN_FILE (chmod 600)"
 info "  상태 확인   agent-bridge status"
 info "  토큰 보기   agent-bridge token"
 info "  로그 보기   agent-bridge logs"
+info "  이벤트 보기 agent-bridge events"
 info "  제거        agent-bridge uninstall"
+info ""
+info "  Claude 훅   agent-bridge hook install  # Claude Code Stop 훅 자동 등록"
 info ""
 
 # --- 7. PATH hint -----------------------------------------------------------

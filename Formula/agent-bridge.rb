@@ -5,8 +5,8 @@
 #   brew install ive2go/agent-bridge/agent-bridge
 #   brew services start agent-bridge
 #
-# When cutting a new release: tag it (e.g. v0.1.1), then update `url` and `sha256`:
-#   curl -fsSL https://github.com/ive2go/agent-bridge/archive/refs/tags/v0.1.1.tar.gz | sha256sum
+# When cutting a new release: tag it (e.g. v0.2.0), then update `url` and `sha256`:
+#   curl -fsSL https://github.com/ive2go/agent-bridge/archive/refs/tags/v0.2.0.tar.gz | sha256sum
 class AgentBridge < Formula
   desc "Zero-dependency local bridge daemon for Orca, Herdr (hc), and iTerm2"
   homepage "https://github.com/ive2go/agent-bridge"
@@ -79,9 +79,49 @@ class AgentBridge < Formula
           fi
           ;;
         version|--version|-V) exec "#{libexec}/bridge.py" --version ;;
+        events)
+          [ -s "$TOKEN_FILE" ] || die "token file not found: $TOKEN_FILE"
+          python3 - "$HOST" "$PORT" "$TOKEN_FILE" <<'PY'
+      import json, sys, urllib.request
+      host, port, token_file = sys.argv[1], sys.argv[2], sys.argv[3]
+      token = open(token_file, encoding="utf-8").read().strip()
+      headers = {"Authorization": f"Bearer {token}"}
+      base = f"http://{host}:{port}/events"
+      try:
+          req = urllib.request.Request(base + "?since=2147483647&limit=1", headers=headers)
+          with urllib.request.urlopen(req, timeout=5) as r:
+              meta = json.loads(r.read().decode("utf-8", "replace"))
+          latest = int(meta.get("latest_seq") or 0)
+          since = max(0, latest - 20)
+          req = urllib.request.Request(f"{base}?since={since}&limit=20", headers=headers)
+          with urllib.request.urlopen(req, timeout=5) as r:
+              data = json.loads(r.read().decode("utf-8", "replace"))
+      except Exception as exc:
+          print(f"agent-bridge: cannot reach {base} ({exc})", file=sys.stderr)
+          sys.exit(1)
+      events = data.get("events", [])
+      print(f"latest_seq={data.get('latest_seq', 0)}  events={len(events)}")
+      for ev in events:
+          line = "#" + str(ev.get("seq", "?")) + "  " + str(ev.get("ts", "")) + "  " + str(ev.get("event", "")) + "  " + str(ev.get("agent", ""))
+          if ev.get("session_id"):
+              line += "  session=" + str(ev["session_id"])
+          if ev.get("cwd"):
+              line += "  cwd=" + str(ev["cwd"])
+          print(line)
+          if ev.get("summary"):
+              print("    " + str(ev["summary"]))
+      PY
+          ;;
+        hook)
+          case "${1:-}" in
+            install) exec python3 "#{opt_libexec}/bridge.py" --install-claude-hook ;;
+            uninstall) exec python3 "#{opt_libexec}/bridge.py" --uninstall-claude-hook ;;
+            *) die "usage: agent-bridge hook <install|uninstall>" ;;
+          esac
+          ;;
         run) exec "#{libexec}/bridge.py" ;;
         help|-h|--help)
-          echo "Usage: agent-bridge [status|start|stop|restart|logs [-f]|token|url|version|run]"
+          echo "Usage: agent-bridge [status|start|stop|restart|logs [-f]|token|url|events|hook install|hook uninstall|version|run]"
           ;;
         *) die "unknown command: $cmd (try: agent-bridge help)" ;;
       esac
@@ -109,6 +149,13 @@ class AgentBridge < Formula
 
       Start the background service (launchd via brew services):
         brew services start agent-bridge
+
+      Register the Claude Code Stop/Notification hooks (backs up settings.json to
+      settings.json.bak and merges only agent-bridge entries):
+        agent-bridge hook install
+
+      Show recent agent-turn events:
+        agent-bridge events
 
       Expose it to the internet only when needed:
         tailscale funnel --bg 8765
