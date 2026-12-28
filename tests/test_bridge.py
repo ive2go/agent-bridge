@@ -407,7 +407,7 @@ class BridgeHttpTest(unittest.TestCase):
         payload = {
             "hook_event_name": "Stop",
             "session_id": "abc-123",
-            "cwd": "/Users/heewon/proj",
+            "cwd": "/Users/me/proj",
             "transcript_path": "/tmp/transcript.jsonl",
             "permission_mode": "default",
             "stop_hook_active": False,
@@ -420,7 +420,7 @@ class BridgeHttpTest(unittest.TestCase):
         self.assertEqual(ev["event"], "stop")
         self.assertEqual(ev["agent"], "claude-code")
         self.assertEqual(ev["session_id"], "abc-123")
-        self.assertEqual(ev["cwd"], "/Users/heewon/proj")
+        self.assertEqual(ev["cwd"], "/Users/me/proj")
         self.assertIs(ev["stop_hook_active"], False)
         self.assertLessEqual(len(ev["summary"]), 500)
         self.assertTrue(ev["summary"].startswith("Done! x"))
@@ -432,7 +432,7 @@ class BridgeHttpTest(unittest.TestCase):
             {
                 "hook_event_name": "Notification",
                 "session_id": "abc-123",
-                "cwd": "/Users/heewon/proj",
+                "cwd": "/Users/me/proj",
                 "message": "Claude needs your permission to use Bash",
                 "title": "Claude Code",
             },
@@ -780,7 +780,7 @@ class HookCliTest(unittest.TestCase):
             {
                 "session_id": "abc-123",
                 "transcript_path": "/tmp/t.jsonl",
-                "cwd": "/Users/heewon/proj",
+                "cwd": "/Users/me/proj",
                 "hook_event_name": "Stop",
                 "stop_hook_active": False,
                 "last_assistant_message": "Finished the task.",
@@ -802,7 +802,7 @@ class HookCliTest(unittest.TestCase):
         self.assertEqual(ev["event"], "stop")
         self.assertEqual(ev["agent"], "claude-code")
         self.assertEqual(ev["session_id"], "abc-123")
-        self.assertEqual(ev["cwd"], "/Users/heewon/proj")
+        self.assertEqual(ev["cwd"], "/Users/me/proj")
         self.assertEqual(ev["summary"], "Finished the task.")
         self.assertIs(ev["stop_hook_active"], False)
 

@@ -243,6 +243,24 @@ agent-bridge events           # 최근 이벤트 보기 (--since N --limit N --j
     "http://127.0.0.1:8765/events?since=$SINCE&limit=20"
   ```
 
+### 2중 완료 감시 워처 예제 (`examples/watcher/`)
+
+`Stop` 훅이 누락되거나(데몬 재시작, 훅 설치 전에 시작한 세션, 네트워크 순단) 해도 영원히 기다리지 않도록,
+**1차 `GET /events` 훅 이벤트 + 2차 `POST /read` 화면 완료 라인 폴백**을 함께 쓰는 5분 주기 감시 스크립트 예제가 [`examples/watcher/`](examples/watcher/) 에 있습니다.
+POSIX `sh` + `python3` 표준 라이브러리만 사용하므로 `curl` · `jq` 없이도 동작합니다.
+
+```bash
+AGENT_BRIDGE_URL="https://<your-host>.ts.net" \
+AGENT_BRIDGE_TOKEN="$(agent-bridge token)" \
+sh examples/watcher/check.sh; echo "exit=$?"   # 0 = 새 이벤트/완료, 1 = 변화 없음, 2 = 관찰 오류
+```
+
+- cron · systemd timer · launchd · AI 비서의 정기 점검에 그대로 붙일 수 있습니다.
+- 감지 결과는 `state/cursor.json` 의 `pending` 에 남고, 처리 후 소비자가 지웁니다.
+- 즉시(1초 이내) push 알림이 필요하면 `Stop` 훅에 webhook/Telegram 전송을 함께 걸고, 이 워처는 폴백으로 둡니다.
+
+자세한 설명과 설정 예시는 [`examples/watcher/README.md`](examples/watcher/README.md) 를 참고하세요.
+
 ### 환경 변수
 
 | 변수 | 기본값 | 설명 |
@@ -305,6 +323,7 @@ brew services start agent-bridge
 python3 -m py_compile bridge.py
 python3 -m unittest discover -s tests -v
 bash -n install.sh
+bash -n examples/watcher/check.sh
 ```
 
 ---
@@ -344,6 +363,9 @@ sender `bridge.py --emit-event <name>` posts hook stdin JSON to `/events` with a
 (so a stopped daemon never breaks Claude Code). `bridge.py --install-claude-hook` / `--uninstall-claude-hook`
 merge or remove only the agent-bridge entries under `hooks.Stop` and `hooks.Notification` in
 `~/.claude/settings.json` (backup: `settings.json.bak`, idempotent, preserves all other settings/hooks).
+A 2-layer polling watcher example (`GET /events` hook events plus a `POST /read` screen-completion
+fallback, exit codes `0`/`1`/`2`) lives in [`examples/watcher/`](examples/watcher/) for cron, systemd
+timers, launchd, or AI assistant scheduled checks.
 Security: loopback-only binding, Bearer token (`chmod 600` token file), hmac-compared, safety filter
 (not a sandbox). MIT licensed.
 
