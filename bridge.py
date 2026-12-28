@@ -10,10 +10,11 @@ agent-bridge — zero-dependency local terminal bridge for Orca / Herdr (hc) / i
 - Python 3 standard library only — no third-party dependencies.
 
 Endpoints:
-  GET  /health    -> {"ok": true, "service": "agent-bridge", "version": "...", "backends": {...}}
+  GET  /health    -> {"ok": true, "service": "agent-bridge", "version": "...", "backends": {...}, "endpoints": [...]}
   GET  /sessions  -> lists terminal sessions for the active/preferred backend
   POST /read      -> {"backend": "orca|herdr|iterm2", "target": "..."}
-  POST /send      -> {"backend": "...", "action": "launch|send", "target": "...", "text": "..."}
+  POST /send      -> {"backend": "...", "action": "launch|send", "target": "...", "text": "...", "submit": true}
+  POST /key       -> {"backend": "orca|herdr|iterm2", "target": "...", "key": "enter"}
 
 Usage:
   BRIDGE_TOKEN=$(openssl rand -hex 24) python3 bridge.py
@@ -31,10 +32,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 HOST = os.environ.get("BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BRIDGE_PORT", "8765"))
@@ -63,6 +65,49 @@ BLOCKED_PATTERNS = [
 ]
 
 VALID_BACKENDS = ("orca", "herdr", "iterm2")
+
+# Allowlist of key names -> raw bytes written to the terminal PTY.
+# Names are matched case-insensitively (see resolve_key).
+KEY_SEQUENCES: dict[str, bytes] = {
+    "enter": b"\r",
+    "return": b"\r",
+    "esc": b"\x1b",
+    "escape": b"\x1b",
+    "ctrl-c": b"\x03",
+    "ctrl+c": b"\x03",
+    "tab": b"\t",
+    "ctrl-u": b"\x15",
+    "ctrl+u": b"\x15",
+    "backspace": b"\x7f",
+    "space": b" ",
+    "up": b"\x1b[A",
+    "down": b"\x1b[B",
+    "left": b"\x1b[D",
+    "right": b"\x1b[C",
+}
+KEY_NAMES = tuple(KEY_SEQUENCES)
+
+# Key names accepted by `hc keys <terminal> <key...>` (herdr-core).
+HERDR_KEYS: dict[str, str] = {
+    "enter": "enter",
+    "return": "enter",
+    "esc": "esc",
+    "escape": "esc",
+    "ctrl-c": "ctrl+c",
+    "ctrl+c": "ctrl+c",
+    "tab": "tab",
+    "ctrl-u": "ctrl+u",
+    "ctrl+u": "ctrl+u",
+    "backspace": "backspace",
+    "space": "space",
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+}
+
+# Brief pause between typing text and writing the submit CR to iTerm2.
+SUBMIT_DELAY_S = 0.15
 
 
 def load_token() -> str:
@@ -125,6 +170,66 @@ def applescript_string(text: str) -> str:
     return f'"{escaped}"'
 
 
+def applescript_bytes_expr(seq: bytes) -> str:
+    """
+    Build an AppleScript expression that yields exactly these ASCII bytes as text.
+    Printable ASCII stays literal; control bytes become ASCII character N.
+    The CR byte becomes (ASCII character 13) and ESC [ A becomes
+    ((ASCII character 27) & "[A").
+    """
+    parts: list[str] = []
+    literal = ""
+    for byte in seq:
+        if 0x20 <= byte <= 0x7E and byte not in (0x22, 0x5C):  # printable, not double-quote or backslash
+            literal += chr(byte)
+            continue
+        if literal:
+            parts.append(applescript_string(literal))
+            literal = ""
+        parts.append(f"(ASCII character {byte})")
+    if literal:
+        parts.append(applescript_string(literal))
+    if not parts:
+        return '""'
+    if len(parts) == 1:
+        return parts[0]
+    return "(" + " & ".join(parts) + ")"
+
+
+def iterm2_write_script(text_expr: str, newline: bool = False) -> str:
+    """AppleScript writing raw text to the current iTerm2 session PTY (no Accessibility permission)."""
+    return (
+        'tell application "iTerm2" to tell current session of current window '
+        f"to write text {text_expr} newline {'YES' if newline else 'NO'}"
+    )
+
+
+def resolve_key(key: str) -> tuple[str, bytes] | None:
+    """Return (normalized_name, bytes) for an allowlisted key, else None."""
+    name = key.strip().lower()
+    seq = KEY_SEQUENCES.get(name)
+    if seq is None:
+        return None
+    return name, seq
+
+
+def parse_bool(value, default: bool = True) -> bool:
+    """Coerce a JSON value to bool; missing/unknown values fall back to default."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "y", "on"):
+            return True
+        if lowered in ("0", "false", "no", "n", "off"):
+            return False
+    return default
+
+
 def pick_backend(preferred: str | None) -> tuple[str | None, str | None, str | None]:
     """
     Resolve which backend to use.
@@ -178,7 +283,7 @@ def read_session(backend: str | None, target: str) -> dict:
     return {"backend": "iterm2", "ok": rc == 0, "stdout": out, "stderr": e}
 
 
-def send_command(backend: str | None, action: str, target: str, text: str) -> dict:
+def send_command(backend: str | None, action: str, target: str, text: str, submit: bool = True) -> dict:
     if not text.strip():
         return {"ok": False, "error": "Empty text/prompt."}
     if not is_safe_text(text):
@@ -194,7 +299,10 @@ def send_command(backend: str | None, action: str, target: str, text: str) -> di
             args = [exe, "terminal", "send"]
             if target:
                 args += ["--terminal", target]
-            args += ["--text", text, "--enter", "--json"]
+            args += ["--text", text]
+            if submit:
+                args += ["--enter"]
+            args += ["--json"]
         rc, out, e = run_cmd(args)
         return {"backend": "orca", "ok": rc == 0, "stdout": out, "stderr": e}
 
@@ -204,17 +312,66 @@ def send_command(backend: str | None, action: str, target: str, text: str) -> di
             quoted = text.replace("'", "'\\''")
             args = [exe, "run", "--bg", "--name", session_name, f"claude -p '{quoted}'"]
         else:
-            args = [exe, "run", "--bg", "--name", session_name, text]
+            if not submit:
+                return {
+                    "ok": False,
+                    "error": "submit=false is not supported on the herdr backend: `hc send` always presses Enter. Use submit=true, or the iterm2/orca backend for drafts.",
+                }
+            # `hc send <terminal> <text>` pastes the text and presses Enter atomically.
+            args = [exe, "send", session_name, text]
         rc, out, e = run_cmd(args)
         return {"backend": "herdr", "ok": rc == 0, "stdout": out, "stderr": e}
 
+    # iterm2: type the text with no trailing newline (TUI-safe with bracketed paste),
+    # pause briefly, then write a raw CR byte so Claude Code / Codex / agy submit the prompt.
     command = f"claude -p {shlex.quote(text)}" if action == "launch" else text
-    script = (
-        'tell application "iTerm2" to tell current session of current window '
-        f"to write text {applescript_string(command)}"
-    )
+    script = iterm2_write_script(applescript_string(command), newline=False)
     rc, out, e = run_cmd([exe, "-e", script])
-    return {"backend": "iterm2", "ok": rc == 0, "stdout": out, "stderr": e}
+    if rc != 0:
+        return {"backend": "iterm2", "ok": False, "stdout": out, "stderr": e, "submitted": False}
+    if not submit:
+        return {"backend": "iterm2", "ok": True, "stdout": out, "stderr": e, "submitted": False}
+    time.sleep(SUBMIT_DELAY_S)
+    submit_script = iterm2_write_script(applescript_bytes_expr(b"\r"), newline=False)
+    rc2, out2, e2 = run_cmd([exe, "-e", submit_script])
+    stdout = "\n".join(part for part in (out, out2) if part)
+    stderr = "\n".join(part for part in (e, e2) if part)
+    return {"backend": "iterm2", "ok": rc2 == 0, "stdout": stdout, "stderr": stderr, "submitted": rc2 == 0}
+
+
+def send_key(backend: str | None, target: str, key: str) -> dict:
+    """Press one allowlisted key on the selected terminal backend."""
+    resolved = resolve_key(key)
+    if resolved is None:
+        return {
+            "ok": False,
+            "error": f"Unknown key '{key}'. Allowed keys: {', '.join(KEY_NAMES)}.",
+            "allowed_keys": list(KEY_NAMES),
+        }
+    key_name, seq = resolved
+    name, exe, err = pick_backend(backend)
+    if not name or not exe:
+        return {"ok": False, "error": err}
+
+    if name == "iterm2":
+        # Write the raw control/escape bytes straight to the session PTY via AppleScript.
+        script = iterm2_write_script(applescript_bytes_expr(seq), newline=False)
+        rc, out, e = run_cmd([exe, "-e", script])
+        return {"backend": "iterm2", "ok": rc == 0, "key": key_name, "stdout": out, "stderr": e}
+
+    if name == "herdr":
+        # `hc keys <terminal> <key...>` presses named keys without pressing Enter.
+        args = [exe, "keys", target or "claude-task", HERDR_KEYS[key_name]]
+        rc, out, e = run_cmd(args)
+        return {"backend": "herdr", "ok": rc == 0, "key": key_name, "stdout": out, "stderr": e}
+
+    # orca: without --enter, `terminal send --text` writes control bytes to the PTY verbatim.
+    args = [exe, "terminal", "send"]
+    if target:
+        args += ["--terminal", target]
+    args += ["--text", seq.decode("ascii"), "--json"]
+    rc, out, e = run_cmd(args)
+    return {"backend": "orca", "ok": rc == 0, "key": key_name, "stdout": out, "stderr": e}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -264,6 +421,7 @@ class Handler(BaseHTTPRequestHandler):
                     "service": "agent-bridge",
                     "version": __version__,
                     "backends": {k: bool(v) for k, v in detect_backends().items()},
+                    "endpoints": ["GET /health", "GET /sessions", "POST /read", "POST /send", "POST /key"],
                 },
             )
             return
@@ -280,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(401, {"ok": False, "error": "Unauthorized"})
             return
         path = self._path()
-        if path not in ("/read", "/send"):
+        if path not in ("/read", "/send", "/key"):
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
         body = self._read_json_body()
@@ -288,14 +446,23 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "Invalid JSON body."})
             return
         if path == "/read":
-            res = read_session(body.get("backend"), str(body.get("target", "")))
+            res = read_session(body.get("backend"), str(body.get("target", "") or ""))
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+        if path == "/key":
+            res = send_key(
+                body.get("backend"),
+                str(body.get("target", "") or ""),
+                str(body.get("key", "") or ""),
+            )
             self._send_json(200 if res.get("ok") else 400, res)
             return
         res = send_command(
             body.get("backend"),
             str(body.get("action", "launch")),
-            str(body.get("target", "")),
-            str(body.get("text", "")),
+            str(body.get("target", "") or ""),
+            str(body.get("text", "") or ""),
+            submit=parse_bool(body.get("submit"), default=True),
         )
         self._send_json(200 if res.get("ok") else 400, res)
 

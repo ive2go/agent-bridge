@@ -331,7 +331,7 @@ case "$cmd" in
   logs) cmd_logs "$@" ;;
   token) cmd_token ;;
   url) cmd_url ;;
-  version|--version|-V) printf 'agent-bridge 0.1.0\n' ;;
+  version|--version|-V) exec "$BRIDGE_PY" --version ;;
   uninstall) cmd_uninstall ;;
   help|-h|--help) usage ;;
   *) printf '알 수 없는 명령: %s\n\n' "$cmd" >&2; usage >&2; exit 2 ;;
