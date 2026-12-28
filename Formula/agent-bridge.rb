@@ -10,8 +10,8 @@
 class AgentBridge < Formula
   desc "Zero-dependency local bridge daemon for Orca, Herdr (hc), and iTerm2"
   homepage "https://github.com/ive2go/agent-bridge"
-  url "https://github.com/ive2go/agent-bridge/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "29d1f9a97c11731089cb8bf49583e77d7ba155918008d302172c56846b2dbbb4"
+  url "https://github.com/ive2go/agent-bridge/archive/refs/tags/v0.2.0.tar.gz"
+  sha256 "50ed91fdc841f1e2d42d3c72b50e2b18122e6088ac218a3a3d9235314a5f4621"
   license "MIT"
   head "https://github.com/ive2go/agent-bridge.git", branch: "main"
 
